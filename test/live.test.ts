@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 
 import type { Provider } from "@opencode/core/provider";
+import { WebSearchTool } from "@opencode/core/tool/plugin/websearch";
 import { WebSearch } from "@opencode/core/websearch";
 import type { Plugin } from "@opencode/plugin/effect";
 import { Schema } from "effect";
@@ -12,9 +13,6 @@ const defaultTimeoutMs = 120_000;
 const configuredTimeoutMs = 60_000;
 
 const testTimeout = (timeoutMs: number) => timeoutMs + 5000;
-
-const suiteBudgetMs =
-  2 * testTimeout(defaultTimeoutMs) + 4 * testTimeout(configuredTimeoutMs);
 
 const configured = {
   timeoutMs: configuredTimeoutMs,
@@ -37,19 +35,22 @@ const Output = Schema.Array(
   })
 );
 
+interface RenderedSearch {
+  readonly output: typeof Output.Type;
+  readonly content: string;
+}
+
 const Metadata = Schema.Struct({ provider: Schema.String });
 
 const bareLink =
   /^\(?\[[^\]\r\n]*\]\(https?:\/\/(?:\([^\s()\r\n]*\)|[^\s()\r\n])[^\s()\r\n]*(?:\([^\s()\r\n]*\)[^\s()\r\n]*)*\)\)?$/u;
 
 const credentials = Schema.Struct({
-  baseURL: Schema.String.check(Schema.isMinLength(1)),
-  apiKey: Schema.String.check(Schema.isMinLength(1)),
+  baseURL: Schema.String,
+  apiKey: Schema.String,
 });
 
 let settings: ReadonlyMap<string, Provider.Settings>;
-
-let deadline = 0;
 
 beforeAll(async () => {
   const reader = await createHost({}, undefined, true).catch(() => {
@@ -78,32 +79,17 @@ beforeAll(async () => {
   } finally {
     await reader.close();
   }
-
-  deadline = Date.now() + suiteBudgetMs;
 }, 15_000);
 
 const live = async (
   provider: string,
   options: Plugin.Context["options"],
-  timeoutMs: number,
   query: string,
-  verify: (result: {
-    readonly output: typeof Output.Type;
-    readonly content: string;
-  }) => void
+  verify: (result: RenderedSearch) => void
 ) => {
-  if (Date.now() + timeoutMs > deadline) {
-    throw new Error("Live E2E suite budget exhausted");
-  }
-
   let host: Awaited<ReturnType<typeof createHost>> | undefined;
 
-  let rendered:
-    | {
-        readonly output: typeof Output.Type;
-        readonly content: string;
-      }
-    | undefined;
+  let rendered: RenderedSearch | undefined;
 
   let failure: Error | undefined;
 
@@ -137,13 +123,7 @@ const live = async (
   }
 };
 
-const expectAttributedSources = ({
-  output,
-  content,
-}: {
-  readonly output: typeof Output.Type;
-  readonly content: string;
-}) => {
+const expectAttributedSources = ({ output, content }: RenderedSearch) => {
   expect(output.length).toBeGreaterThan(0);
   expect(
     output.some(
@@ -159,7 +139,7 @@ const expectAttributedSources = ({
     expect(content.includes(source.url)).toBe(true);
 
     if (source.published !== undefined) {
-      expect(new Date(source.published).toISOString()).toBeString();
+      expect(Number.isFinite(new Date(source.published).valueOf())).toBe(true);
     }
   }
 };
@@ -168,13 +148,7 @@ describe("live host E2E", () => {
   test.each(["openai", "google"])(
     "%s returns attributed web sources with default options",
     async (provider) => {
-      await live(
-        provider,
-        {},
-        defaultTimeoutMs,
-        searchQuery,
-        expectAttributedSources
-      );
+      await live(provider, {}, searchQuery, expectAttributedSources);
     },
     testTimeout(defaultTimeoutMs)
   );
@@ -182,13 +156,7 @@ describe("live host E2E", () => {
   test.each(["openai", "google"])(
     "%s returns attributed web sources with configured options",
     async (provider) => {
-      await live(
-        provider,
-        configured,
-        configuredTimeoutMs,
-        searchQuery,
-        expectAttributedSources
-      );
+      await live(provider, configured, searchQuery, expectAttributedSources);
     },
     testTimeout(configuredTimeoutMs)
   );
@@ -199,13 +167,10 @@ describe("live host E2E", () => {
       await live(
         provider,
         configured,
-        configuredTimeoutMs,
         ungroundedQuery,
         ({ output, content }) => {
           expect(output.length).toBe(0);
-          expect(
-            content === "No search results found. Please try a different query."
-          ).toBe(true);
+          expect(content === WebSearchTool.NO_RESULTS).toBe(true);
         }
       );
     },

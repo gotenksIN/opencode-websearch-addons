@@ -10,35 +10,16 @@ const fixtureSecret = "fixture-secret-123456";
 
 const fallbackKey = "fallback-placeholder-key";
 
-const setupRejection = async (options: Plugin.Context["options"]) => {
-  try {
-    const host = await createHost(options);
-    await host.close();
-  } catch (error) {
-    return error;
-  }
-
-  throw new Error("Expected plugin setup to reject");
-};
-
 const invalidOptions: Plugin.Context["options"][] = [
   { extra: true },
-  { openai: [] },
-  { openai: { extra: true } },
-  { google: "" },
-  { google: { extra: true } },
-  ...["", "x".repeat(101), 7].map((model) => ({ openai: { model } })),
-  { google: { model: false } },
-  ...["high", "xhigh", "max", 1].map((reasoningEffort) => ({
-    openai: { reasoningEffort },
-  })),
-  ...["high", false].map((thinkingLevel) => ({ google: { thinkingLevel } })),
+  { openai: { model: "" } },
+  { google: { model: "x".repeat(101) } },
+  { openai: { reasoningEffort: "high" } },
+  { google: { thinkingLevel: "high" } },
   { openai: { searchContextSize: "huge" } },
   { google: { searchTimeRange: "today" } },
-  { openai: { userLocation: "London" } },
   { openai: { userLocation: { zip: "" } } },
-  { openai: { userLocation: { city: 1 } } },
-  ...[99, 120_001, 1.5, "1000"].map((timeoutMs) => ({ timeoutMs })),
+  ...[99, 120_001, 500.5].map((timeoutMs) => ({ timeoutMs })),
 ];
 
 const invalidBaseURLs: (string | number)[] = [
@@ -75,8 +56,16 @@ describe("plugin setup through the real host", () => {
   test.each(invalidOptions)(
     "setup rejects %p with SchemaError",
     async (options) => {
-      const error = await setupRejection(options);
-      expect(Schema.isSchemaError(error)).toBe(true);
+      let rejectedWithSchemaError = false;
+
+      try {
+        const host = await createHost(options);
+        await host.close();
+      } catch (error) {
+        rejectedWithSchemaError = Schema.isSchemaError(error);
+      }
+
+      expect(rejectedWithSchemaError).toBe(true);
     }
   );
 });

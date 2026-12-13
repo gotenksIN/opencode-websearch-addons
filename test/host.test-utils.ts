@@ -77,8 +77,8 @@ export const createHost = async (
           Global.Service.pipe(
             Effect.map((isolated) => ({
               ...isolated,
-              home: Global.make().home,
-              config: process.env.OPENCODE_CONFIG_DIR ?? Global.make().config,
+              home: Global.Path.home,
+              config: process.env.OPENCODE_CONFIG_DIR ?? Global.Path.config,
             }))
           )
         ).pipe(Layer.provide(isolatedGlobal))
@@ -176,22 +176,6 @@ export const createHost = async (
         query: "fixture query",
       });
 
-    const failure = async (providerID: string) => {
-      const exit = await run(Effect.exit(queryEffect(providerID)));
-
-      if (Exit.isSuccess(exit)) {
-        throw new Error("Expected a host request failure");
-      }
-
-      const error = Cause.findErrorOption(exit.cause);
-
-      if (error._tag === "Some") {
-        return error.value;
-      }
-
-      throw new Error("Host failed with a defect instead of a request error");
-    };
-
     return {
       close,
       settings: async () => {
@@ -216,13 +200,25 @@ export const createHost = async (
           signal,
         }),
       failureCause: async (providerID: string) => {
-        const error = await failure(providerID);
+        const exit = await run(Effect.exit(queryEffect(providerID)));
+
+        if (Exit.isSuccess(exit)) {
+          throw new Error("Expected a host request failure");
+        }
+
+        const error = Cause.findErrorOption(exit.cause);
+
+        if (error._tag !== "Some") {
+          throw new Error(
+            "Host failed with a defect instead of a request error"
+          );
+        }
 
         if (
-          error instanceof WebSearch.RequestError &&
-          error.cause instanceof Error
+          error.value instanceof WebSearch.RequestError &&
+          error.value.cause instanceof Error
         ) {
-          return error.cause;
+          return error.value.cause;
         }
 
         throw new Error(
