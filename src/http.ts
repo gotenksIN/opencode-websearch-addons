@@ -1,13 +1,13 @@
-import { Provider } from "@opencode/plugin/effect";
-import type { Plugin, WebSearch } from "@opencode/plugin/effect";
 import {
   Cause,
   Channel,
   Duration,
   Effect,
   Option,
+  Predicate,
   Pull,
   Redacted,
+  Schema,
   Stream,
 } from "effect";
 import { Sse } from "effect/encoding";
@@ -19,29 +19,11 @@ import {
   HttpClientResponse,
 } from "effect/http";
 
-export type { Credential, Plugin, WebSearch } from "@opencode/plugin/effect";
-
-export type JsonValue =
-  | string
-  | number
-  | boolean
-  | null
-  | JsonValue[]
-  | { readonly [key: string]: JsonValue | undefined };
-
-export const isJSONString = <T>(value: T): value is T & string =>
-  Object.prototype.toString.call(value) === "[object String]";
-
-export const isJSONNumber = <T>(value: T): value is T & number =>
-  Object.prototype.toString.call(value) === "[object Number]";
-
-export const isRecord = (value: unknown): value is Record<string, JsonValue> =>
-  value instanceof Object && !Array.isArray(value);
-
-const isJSONArray = (value: unknown): value is JsonValue[] =>
-  Array.isArray(value);
-
 const safeRequest = HttpClientRequest.post("https://provider.invalid/");
+
+const decodeJsonString = Schema.decodeEffect(
+  Schema.fromJsonString(Schema.Json)
+);
 
 export const sanitizeEncodeError = (provider: string) =>
   new HttpClientError.HttpClientError({
@@ -51,7 +33,7 @@ export const sanitizeEncodeError = (provider: string) =>
     }),
   });
 
-export const sanitizeTransportError = (provider: string) =>
+const sanitizeTransportError = (provider: string) =>
   new HttpClientError.HttpClientError({
     reason: new HttpClientError.TransportError({
       request: safeRequest,
@@ -59,7 +41,7 @@ export const sanitizeTransportError = (provider: string) =>
     }),
   });
 
-export const sanitizeReadError = (provider: string) =>
+const sanitizeReadError = (provider: string) =>
   new HttpClientError.HttpClientError({
     reason: new HttpClientError.TransportError({
       request: safeRequest,
@@ -67,153 +49,59 @@ export const sanitizeReadError = (provider: string) =>
     }),
   });
 
-export const withRequestOptions = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-  effect.pipe(
-    Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
-    Effect.provideService(HttpClient.TracerDisabledWhen, () => true)
+export const runSearch = <A, E, R>(
+  timeoutMs: number,
+  effect: Effect.Effect<A, E, R>
+) =>
+  Effect.yieldNow.pipe(
+    Effect.andThen(effect),
+    Effect.timeoutOrElse({
+      duration: Duration.millis(timeoutMs),
+      orElse: () =>
+        Effect.fail(
+          new DOMException("The operation timed out.", "TimeoutError")
+        ),
+    })
   );
 
-export const withSearchTimeout =
-  (timeoutMs: number) =>
-  <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-    effect.pipe(
-      Effect.timeoutOrElse({
-        duration: Duration.millis(timeoutMs),
-        orElse: () =>
-          Effect.fail(
-            new DOMException("The operation timed out.", "TimeoutError")
-          ),
-      })
-    );
-
-export const providerBaseURL = Effect.fnUntraced(function* providerBaseURL(
-  ctx: Pick<Plugin.Context, "provider">,
-  providerID: string
-) {
-  const result = yield* ctx.provider
-    .get({ providerID: Provider.ID.make(providerID) })
-    .pipe(
-      Effect.mapError(
-        () =>
-          new Error(
-            `Unable to read ${providerID} provider settings. Try again.`
-          )
-      )
-    );
-
-  const settings: unknown = result?.data?.settings;
-  const baseURL = isRecord(settings) ? settings.baseURL : undefined;
-
-  const trimmed = isJSONString(baseURL)
-    ? baseURL.trim().replace(/\/+$/u, "")
-    : "";
-
-  return trimmed.length > 0 ? trimmed : undefined;
-});
-
-export interface InternalSource {
-  readonly url: string;
-  title?: string;
-  published?: number;
-  readonly spans: string[];
-  readonly seenSpans: Set<string>;
-}
-
-export const parsedTimestamp = (value: JsonValue | undefined) => {
-  if (isJSONNumber(value) && Number.isFinite(value)) {
-    return Math.abs(value) <= 8.64e15 ? value : undefined;
+const safeEncodeComponent = (value: string) => {
+  try {
+    return encodeURIComponent(value);
+  } catch {
+    return value;
   }
-
-  const parsed =
-    isJSONString(value) && value.length > 0 ? Date.parse(value) : Number.NaN;
-
-  return Number.isFinite(parsed) ? parsed : undefined;
 };
-
-export const isSourceURL = (value: string) => {
-  if (!URL.canParse(value)) {
-    return false;
-  }
-
-  const { protocol } = new URL(value);
-
-  return protocol === "http:" || protocol === "https:";
-};
-
-export const sliceSpan = (
-  text: string,
-  rawStart: JsonValue | undefined,
-  rawEnd: JsonValue | undefined
-) => {
-  if (!isJSONNumber(rawStart) || !isJSONNumber(rawEnd)) {
-    return "";
-  }
-
-  const start = Math.max(0, Math.min(rawStart, text.length));
-  const end = Math.max(start, Math.min(rawEnd, text.length));
-
-  return text.slice(start, end);
-};
-
-const parseJSON = (text: string) => {
-  const value: unknown = JSON.parse(text);
-
-  if (
-    value === null ||
-    value === true ||
-    value === false ||
-    isJSONString(value) ||
-    isJSONNumber(value) ||
-    isJSONArray(value) ||
-    isRecord(value)
-  ) {
-    return value satisfies JsonValue;
-  }
-
-  throw new TypeError("Invalid JSON value");
-};
-
-const decodeJSONText = (text: string) =>
-  Effect.try({
-    try: () => parseJSON(text),
-    catch: () => new Error("Invalid provider response: body is not valid JSON"),
-  });
-
-export const readJSON = Effect.fnUntraced(function* readJSON(
-  response: HttpClientResponse.HttpClientResponse,
-  provider: string
-) {
-  const text = yield* response.text.pipe(
-    Effect.mapError(() => sanitizeReadError(provider))
-  );
-
-  return yield* decodeJSONText(text);
-});
 
 export const sanitizeProviderMessage = (
   message: string,
   credentials: readonly Redacted.Redacted[] = []
 ) => {
-  let sanitized = message
+  let sanitized = message;
+
+  for (const credential of credentials) {
+    const secret = Redacted.value(credential);
+
+    if (secret.length === 0) {
+      continue;
+    }
+
+    sanitized = sanitized.replaceAll(secret, "[REDACTED]");
+    const encoded = safeEncodeComponent(secret);
+
+    if (encoded !== secret) {
+      sanitized = sanitized.replaceAll(encoded, "[REDACTED]");
+    }
+  }
+
+  return sanitized
     .replaceAll(
       /(?<quote>["']?)(?<key>\b(?:api[ _-]?key|x-goog-api-key|authorization|access[ _-]?token|refresh[ _-]?token|key)\b)\k<quote>(?<separator>\s*[:=]\s*)(?:Bearer\s+)?(?:"[^"]*"|'[^']*'|[^\s,;]+)/giu,
       "$<quote>$<key>$<quote>$<separator>[REDACTED]"
     )
     .replaceAll(/\bBearer\s+[^\s,;]+/giu, "Bearer [REDACTED]")
-    .replaceAll(/\bhttps?:\/\/[^\s"'<>]+/giu, "[REDACTED]");
-
-  for (const credential of credentials) {
-    const secret = Redacted.value(credential);
-
-    if (secret.length > 0) {
-      sanitized = sanitized.replaceAll(secret, "[REDACTED]");
-    }
-  }
-
-  return sanitized.replaceAll(
-    /\b(?:sk|pk)-[A-Za-z0-9._-]{6,}\b/giu,
-    "[REDACTED]"
-  );
+    .replaceAll(/\bhttps?:\/\/[^\s"'<>]+/giu, "[REDACTED]")
+    .replaceAll(/\b(?:sk|pk)-[A-Za-z0-9._-]{6,}\b/giu, "[REDACTED]")
+    .replaceAll(/\bAIza[A-Za-z0-9_-]{20,}\b/gu, "[REDACTED]");
 };
 
 const imfFixdate =
@@ -232,7 +120,17 @@ const containsCredential = (
   credentials.some((credential) => {
     const secret = Redacted.value(credential);
 
-    return secret.length > 0 && value.includes(secret);
+    if (secret.length === 0) {
+      return false;
+    }
+
+    if (value.includes(secret)) {
+      return true;
+    }
+
+    const encoded = safeEncodeComponent(secret);
+
+    return encoded !== secret && value.includes(encoded);
   });
 
 const parseHttpDate = (value: string) => {
@@ -280,40 +178,55 @@ const safeRetryAfter = (
   return normalized;
 };
 
-export const providerError = Effect.fnUntraced(function* providerError(
+export const isJsonObject = (
+  value: Schema.Json | undefined
+): value is Schema.JsonObject => Predicate.isObject(value);
+
+export const isJsonArray = (
+  value: Schema.Json | undefined
+): value is Schema.JsonArray => Array.isArray(value);
+
+const extractErrorDetail = (body: Schema.Json) => {
+  const target = isJsonArray(body) && body.length === 1 ? body[0] : body;
+
+  if (!isJsonObject(target)) {
+    return null;
+  }
+
+  if (isJsonObject(target.error) && Predicate.isString(target.error.message)) {
+    return target.error.message;
+  }
+
+  if (Predicate.isString(target.error)) {
+    return target.error;
+  }
+
+  return null;
+};
+
+const providerError = Effect.fnUntraced(function* providerError(
   response: HttpClientResponse.HttpClientResponse,
   provider: string,
   credentials: readonly Redacted.Redacted[] = []
 ) {
-  let detail: string | undefined;
+  let detail: string | null = null;
 
   const text = yield* response.text.pipe(
     Effect.catch(() => Effect.succeed(""))
   );
 
   if (text.length > 0) {
-    const body = yield* decodeJSONText(text).pipe(
+    const body = yield* decodeJsonString(text).pipe(
       Effect.catch(() => Effect.succeed(undefined))
     );
 
-    if (
-      body !== undefined &&
-      isRecord(body) &&
-      isRecord(body.error) &&
-      isJSONString(body.error.message)
-    ) {
-      detail = body.error.message;
-    } else if (
-      body !== undefined &&
-      isRecord(body) &&
-      isJSONString(body.error)
-    ) {
-      detail = body.error;
+    if (body !== undefined) {
+      detail = extractErrorDetail(body);
     }
   }
 
   const sanitizedDetail =
-    detail === undefined || detail.length === 0
+    detail === null || detail.length === 0
       ? undefined
       : sanitizeProviderMessage(detail, credentials);
 
@@ -345,19 +258,72 @@ export const providerError = Effect.fnUntraced(function* providerError(
   );
 });
 
+export const executeJsonRequest = Effect.fnUntraced(
+  function* executeJsonRequest<A, E>(
+    client: HttpClient.HttpClient,
+    provider: string,
+    baseRequest: HttpClientRequest.HttpClientRequest,
+    body: Schema.Json,
+    credentials: readonly Redacted.Redacted[],
+    onResponse: (
+      response: HttpClientResponse.HttpClientResponse
+    ) => Effect.Effect<A, E>
+  ) {
+    const request = yield* HttpClientRequest.bodyJson(body)(baseRequest).pipe(
+      Effect.mapError(() => sanitizeEncodeError(provider))
+    );
+
+    return yield* Effect.scoped(
+      Effect.gen(function* scopedRequest() {
+        const response = yield* HttpClient.withScope(client)
+          .execute(request)
+          .pipe(
+            Effect.mapError(() => sanitizeTransportError(provider)),
+            Effect.provideService(FetchHttpClient.RequestInit, {
+              redirect: "error",
+            }),
+            Effect.provideService(HttpClient.TracerDisabledWhen, () => true)
+          );
+
+        if (response.status < 200 || response.status >= 300) {
+          return yield* providerError(response, provider, credentials);
+        }
+
+        return yield* onResponse(response);
+      })
+    );
+  }
+);
+
+export const readJSON = Effect.fnUntraced(function* readJSON(
+  response: HttpClientResponse.HttpClientResponse,
+  provider: string
+) {
+  const text = yield* response.text.pipe(
+    Effect.mapError(() => sanitizeReadError(provider))
+  );
+
+  return yield* decodeJsonString(text).pipe(
+    Effect.mapError(
+      () => new Error("Invalid provider response: body is not valid JSON")
+    )
+  );
+});
+
 const parseSSEPayload = (payload: string, provider: string) =>
-  Effect.try({
-    try: () => parseJSON(payload),
-    catch: () =>
-      new Error(
-        `Invalid ${provider} web search response: malformed stream event`
-      ),
-  });
+  decodeJsonString(payload).pipe(
+    Effect.mapError(
+      () =>
+        new Error(
+          `Invalid ${provider} web search response: malformed stream event`
+        )
+    )
+  );
 
 const makeSseDataChannel = (skipDone: boolean) =>
   Channel.fromTransform<
     readonly [string, ...string[]],
-    HttpClientError.HttpClientError | Sse.SseError,
+    HttpClientError.HttpClientError,
     unknown,
     readonly [string, ...string[]],
     HttpClientError.HttpClientError,
@@ -368,7 +334,6 @@ const makeSseDataChannel = (skipDone: boolean) =>
   >((upstream) =>
     Effect.sync(() => {
       const queue: string[] = [];
-      let pendingError: Sse.SseError | undefined;
       let doneState: Option.Option<unknown> = Option.none();
 
       const parser = Sse.makeParser(
@@ -397,14 +362,6 @@ const makeSseDataChannel = (skipDone: boolean) =>
           return Effect.succeed(chunk);
         }
 
-        if (pendingError !== undefined) {
-          const error = pendingError;
-          pendingError = undefined;
-          parser.reset();
-
-          return Effect.fail(error);
-        }
-
         if (Option.isSome(doneState)) {
           return Cause.done(doneState.value);
         }
@@ -414,7 +371,7 @@ const makeSseDataChannel = (skipDone: boolean) =>
 
       const pull: Pull.Pull<
         readonly [string, ...string[]],
-        HttpClientError.HttpClientError | Sse.SseError,
+        HttpClientError.HttpClientError,
         unknown
       > = Effect.suspend(() => {
         const immediate = nextQueued();
@@ -431,22 +388,13 @@ const makeSseDataChannel = (skipDone: boolean) =>
           Effect.flatMap((step) => {
             if (step._tag === "Done") {
               doneState = Option.some(step.leftover);
-              const error = parser.feed("\n\n");
-
-              if (error !== undefined) {
-                pendingError = error;
-              }
+              parser.feed("\n\n");
 
               return pull;
             }
 
             for (const text of step.chunks) {
-              const error = parser.feed(text);
-
-              if (error !== undefined) {
-                pendingError = error;
-                break;
-              }
+              parser.feed(text);
             }
 
             return pull;
@@ -483,32 +431,8 @@ export const sseEvents = (
         }).pipe(
           Stream.decodeText(),
           Stream.pipeThroughChannel(makeSseDataChannel(skipDone)),
-          Stream.mapError((failure) =>
-            failure instanceof Sse.SseError
-              ? new Error(
-                  `Invalid ${provider} web search response: malformed stream event`
-                )
-              : failure
-          ),
           Stream.mapEffect((payload) => parseSSEPayload(payload, provider))
         )
       );
     })
   );
-
-export const toResult = (source: InternalSource) => {
-  const title =
-    source.title === undefined || source.title.length === 0
-      ? {}
-      : { title: source.title };
-
-  const content =
-    source.spans.length === 0 ? {} : { content: source.spans.join(" ") };
-
-  return {
-    url: source.url,
-    ...title,
-    ...content,
-    time: source.published === undefined ? {} : { published: source.published },
-  } satisfies WebSearch.Result;
-};

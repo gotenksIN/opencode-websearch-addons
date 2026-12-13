@@ -1,8 +1,6 @@
 import { Provider } from "@opencode/plugin/effect";
-import { Effect, Redacted } from "effect";
-
-import { isJSONString, isRecord } from "./types.js";
-import type { Credential, Plugin } from "./types.js";
+import type { Credential, Plugin } from "@opencode/plugin/effect";
+import { Effect, Predicate, Redacted } from "effect";
 
 export type IntegrationContext = Pick<
   Plugin.Context,
@@ -25,14 +23,18 @@ export type ResolvedCredential =
       readonly type: "other";
     };
 
+export interface ResolvedAuth {
+  readonly credential: ResolvedCredential;
+  readonly baseURL?: string;
+}
+
 const extractAccountID = (credential: Credential.OAuth) => {
   const { metadata } = credential;
+  const account = Predicate.isObject(metadata) ? metadata.accountID : undefined;
 
-  const account = isRecord(metadata)
-    ? (metadata.accountID ?? metadata.accountId)
-    : "";
-
-  return isJSONString(account) && account.length > 0 ? account : undefined;
+  return Predicate.isString(account) && account.length > 0
+    ? account
+    : undefined;
 };
 
 const toResolvedCredential = (credential: Credential.Value) => {
@@ -59,6 +61,55 @@ const toResolvedCredential = (credential: Credential.Value) => {
   return resolved;
 };
 
+const parseBaseURL = (
+  settings: Provider.Settings | undefined,
+  providerID: string
+) => {
+  const rawBaseURL: unknown = Predicate.isObject(settings)
+    ? settings.baseURL
+    : undefined;
+
+  if (rawBaseURL === undefined) {
+    return Effect.succeed(undefined);
+  }
+
+  if (!Predicate.isString(rawBaseURL)) {
+    return Effect.fail(
+      new Error(`Invalid ${providerID} provider settings.baseURL`)
+    );
+  }
+
+  const trimmed = rawBaseURL.trim();
+
+  if (trimmed.length === 0) {
+    return Effect.succeed(undefined);
+  }
+
+  if (!URL.canParse(trimmed)) {
+    return Effect.fail(
+      new Error(`Invalid ${providerID} provider settings.baseURL`)
+    );
+  }
+
+  const parsed = new URL(trimmed);
+
+  if (
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    parsed.search.length > 0 ||
+    parsed.hash.length > 0 ||
+    trimmed.includes("?") ||
+    trimmed.includes("#") ||
+    parsed.username.length > 0 ||
+    parsed.password.length > 0
+  ) {
+    return Effect.fail(
+      new Error(`Invalid ${providerID} provider settings.baseURL`)
+    );
+  }
+
+  return Effect.succeed(trimmed.replace(/\/+$/u, ""));
+};
+
 export const resolveCredential = Effect.fnUntraced(function* resolveCredential(
   ctx: IntegrationContext,
   integrationID: string
@@ -70,22 +121,22 @@ export const resolveCredential = Effect.fnUntraced(function* resolveCredential(
       .get({ providerID: Provider.ID.make(integrationID) })
       .pipe(Effect.catch(() => Effect.succeed(undefined)));
 
-    const settings: unknown = provider?.data?.settings;
+    const settings = provider?.data?.settings;
 
-    const apiKey =
-      settings !== undefined && isRecord(settings)
-        ? settings.apiKey
-        : undefined;
+    const apiKey: unknown = Predicate.isObject(settings)
+      ? settings.apiKey
+      : undefined;
 
-    if (
-      apiKey !== undefined &&
-      isJSONString(apiKey) &&
-      apiKey.trim().length > 0
-    ) {
+    if (Predicate.isString(apiKey) && apiKey.trim().length > 0) {
+      const baseURL = yield* parseBaseURL(settings, integrationID);
+
       return {
-        type: "key",
-        key: Redacted.make(apiKey.trim()),
-      } satisfies ResolvedCredential;
+        credential: {
+          type: "key",
+          key: Redacted.make(apiKey.trim()),
+        },
+        baseURL,
+      } satisfies ResolvedAuth;
     }
 
     return yield* Effect.fail(
@@ -95,7 +146,7 @@ export const resolveCredential = Effect.fnUntraced(function* resolveCredential(
     );
   }
 
-  const credential = yield* ctx.integration.connection
+  const rawCredential = yield* ctx.integration.connection
     .resolve(connection)
     .pipe(
       Effect.mapError(
@@ -106,7 +157,7 @@ export const resolveCredential = Effect.fnUntraced(function* resolveCredential(
       )
     );
 
-  if (!credential) {
+  if (!rawCredential) {
     return yield* Effect.fail(
       new Error(
         `Unable to resolve ${integrationID} credentials. Reconnect the ${integrationID} integration and try again.`
@@ -114,5 +165,20 @@ export const resolveCredential = Effect.fnUntraced(function* resolveCredential(
     );
   }
 
-  return toResolvedCredential(credential);
+  const credential = toResolvedCredential(rawCredential);
+
+  const provider = yield* ctx.provider
+    .get({ providerID: Provider.ID.make(integrationID) })
+    .pipe(
+      Effect.mapError(
+        () =>
+          new Error(
+            `Unable to read ${integrationID} provider settings. Try again.`
+          )
+      )
+    );
+
+  const baseURL = yield* parseBaseURL(provider?.data?.settings, integrationID);
+
+  return { credential, baseURL } satisfies ResolvedAuth;
 });

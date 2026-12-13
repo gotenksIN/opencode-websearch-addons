@@ -1,45 +1,51 @@
-import { Effect, Stream } from "effect";
-import type { Redacted } from "effect";
-import { HttpClient, HttpClientRequest } from "effect/http";
-import type { HttpClientResponse } from "effect/http";
+import { Effect, Predicate, Stream } from "effect";
+import type { Redacted, Schema } from "effect";
+import { HttpClientRequest } from "effect/http";
+import type { HttpClient, HttpClientResponse } from "effect/http";
 
 import { resolveCredential } from "./auth.js";
 import type { IntegrationContext } from "./auth.js";
 import type { OpenAIOptions } from "./config.js";
 import {
-  isJSONNumber,
-  isJSONString,
-  isRecord,
+  executeJsonRequest,
+  isJsonArray,
+  isJsonObject,
+  readJSON,
+  runSearch,
+  sanitizeProviderMessage,
+  sseEvents,
+} from "./http.js";
+import {
+  SourceCollector,
   isSourceURL,
   parsedTimestamp,
-  providerBaseURL,
-  providerError,
-  readJSON,
-  sanitizeEncodeError,
-  sanitizeProviderMessage,
-  sanitizeTransportError,
   sliceSpan,
-  sseEvents,
-  toResult,
-  withRequestOptions,
-  withSearchTimeout,
-} from "./types.js";
-import type { InternalSource, JsonValue, WebSearch } from "./types.js";
+} from "./sources.js";
 
 const publicEndpoint = "https://api.openai.com/v1/responses";
 const codexEndpoint = "https://chatgpt.com/backend-api/codex/responses";
 
 const buildResponsesBody = (config: OpenAIOptions, query: string) => {
-  const tool: Record<string, JsonValue> = {};
+  const tool: Record<string, Schema.Json> = {};
   tool.type = "web_search";
   tool.search_context_size = config.searchContextSize;
   tool.external_web_access = true;
 
-  if (config.userLocation) {
-    tool.user_location = { type: "approximate", ...config.userLocation };
+  if (config.userLocation !== undefined) {
+    const location: Record<string, string> = {};
+
+    for (const [key, value] of Object.entries(config.userLocation)) {
+      if (value !== undefined && value.length > 0) {
+        location[key] = value;
+      }
+    }
+
+    if (Object.keys(location).length > 0) {
+      tool.user_location = { type: "approximate", ...location };
+    }
   }
 
-  const body: Record<string, JsonValue> = {};
+  const body: Record<string, Schema.Json> = {};
   body.model = config.model;
   body.input = [
     { role: "user", content: [{ type: "input_text", text: query }] },
@@ -54,36 +60,36 @@ const buildResponsesBody = (config: OpenAIOptions, query: string) => {
 };
 
 const incompleteError = (
-  response: Record<string, JsonValue>,
+  response: Schema.JsonObject,
   credentials: readonly Redacted.Redacted[]
 ) => {
-  const details = isRecord(response.incomplete_details)
+  const details = isJsonObject(response.incomplete_details)
     ? response.incomplete_details
     : {};
 
-  const reason = isJSONString(details.reason)
+  const reason = Predicate.isString(details.reason)
     ? sanitizeProviderMessage(details.reason, credentials)
     : "unknown reason";
 
   return new Error(`OpenAI web search incomplete: ${reason}`);
 };
 
-const streamErrorMessage = (payload: Record<string, JsonValue>) => {
-  const response = isRecord(payload.response) ? payload.response : {};
-  const responseError = isRecord(response.error) ? response.error : {};
-  const error = isRecord(payload.error) ? payload.error : {};
+const streamErrorMessage = (payload: Schema.JsonObject) => {
+  const response = isJsonObject(payload.response) ? payload.response : {};
+  const responseError = isJsonObject(response.error) ? response.error : {};
+  const error = isJsonObject(payload.error) ? payload.error : {};
   let message: string | undefined;
   let code: string | undefined;
 
   for (const value of [payload.message, error.message, responseError.message]) {
-    if (isJSONString(value) && value.length > 0) {
+    if (Predicate.isString(value) && value.length > 0) {
       message = value;
       break;
     }
   }
 
   for (const value of [payload.code, error.code, responseError.code]) {
-    if (isJSONString(value) && value.length > 0) {
+    if (Predicate.isString(value) && value.length > 0) {
       code = value;
       break;
     }
@@ -102,7 +108,7 @@ const readOutputItems = Effect.fnUntraced(function* readOutputItems(
 ) {
   const body = yield* readJSON(response, "OpenAI");
 
-  if (!isRecord(body)) {
+  if (!isJsonObject(body)) {
     return yield* Effect.fail(
       new Error("Invalid OpenAI web search response: body is not an object")
     );
@@ -112,7 +118,7 @@ const readOutputItems = Effect.fnUntraced(function* readOutputItems(
     return yield* Effect.fail(incompleteError(body, credentials));
   }
 
-  if (body.status === "failed" || isRecord(body.error)) {
+  if (body.status === "failed" || isJsonObject(body.error)) {
     const message = streamErrorMessage(body);
 
     return yield* Effect.fail(
@@ -128,7 +134,7 @@ const readOutputItems = Effect.fnUntraced(function* readOutputItems(
     );
   }
 
-  if (!Array.isArray(body.output)) {
+  if (!isJsonArray(body.output)) {
     return yield* Effect.fail(
       new TypeError("Invalid OpenAI web search response: missing output")
     );
@@ -149,20 +155,20 @@ const collectOutputItems = Effect.fnUntraced(function* collectOutputItems(
     return yield* readOutputItems(response, credentials);
   }
 
-  const items: JsonValue[] = [];
-  let completed: JsonValue[] | undefined;
+  const items: Schema.Json[] = [];
+  let completed: Schema.JsonArray | undefined;
   let terminal = false;
 
   yield* Stream.runForEachWhile(
     sseEvents(response, "OpenAI", true),
     (payload) => {
-      if (!isRecord(payload)) {
+      if (!isJsonObject(payload)) {
         return Effect.succeed(true);
       }
 
       if (
         payload.type === "response.output_item.done" &&
-        isRecord(payload.item)
+        isJsonObject(payload.item)
       ) {
         items.push(payload.item);
 
@@ -172,7 +178,7 @@ const collectOutputItems = Effect.fnUntraced(function* collectOutputItems(
       if (payload.type === "response.incomplete") {
         return Effect.fail(
           incompleteError(
-            isRecord(payload.response) ? payload.response : {},
+            isJsonObject(payload.response) ? payload.response : {},
             credentials
           )
         );
@@ -181,11 +187,11 @@ const collectOutputItems = Effect.fnUntraced(function* collectOutputItems(
       if (payload.type === "response.completed") {
         terminal = true;
 
-        const output = isRecord(payload.response)
+        const output = isJsonObject(payload.response)
           ? payload.response.output
           : undefined;
 
-        if (Array.isArray(output)) {
+        if (isJsonArray(output)) {
           completed = output;
         }
 
@@ -217,49 +223,13 @@ const collectOutputItems = Effect.fnUntraced(function* collectOutputItems(
   return completed !== undefined && completed.length > 0 ? completed : items;
 });
 
-const addSource = (
-  sourcesByURL: Map<string, InternalSource>,
-  url: string,
-  fields: {
-    readonly title?: string;
-    readonly published?: number;
-    readonly span?: string;
-  }
-) => {
-  let source = sourcesByURL.get(url);
-
-  if (!source) {
-    source = { url, spans: [], seenSpans: new Set() };
-    sourcesByURL.set(url, source);
-  }
-
-  if (
-    (source.title === undefined || source.title.length === 0) &&
-    fields.title !== undefined &&
-    fields.title.length > 0
-  ) {
-    source.title = fields.title;
-  }
-
-  if (source.published === undefined && fields.published !== undefined) {
-    source.published = fields.published;
-  }
-
-  const { span } = fields;
-
-  if (span !== undefined && span.length > 0 && !source.seenSpans.has(span)) {
-    source.seenSpans.add(span);
-    source.spans.push(span);
-  }
-};
-
 interface TextRange {
   readonly start: number;
   readonly end: number;
 }
 
 const citationMarker =
-  /^(?:\(?\[[^\]\r\n]*\]\(https?:\/\/[^\s)\r\n]+\)\)?|\[\d+(?:[ ,–-]+\d+)*\]|\uE200cite\uE202[^\uE201]+\uE201)$/u;
+  /^(?:\(?\[[^\]\r\n]*\]\(https?:\/\/(?:\([^\s()\r\n]*\)|[^\s()\r\n])[^\s()\r\n]*(?:\([^\s()\r\n]*\)[^\s()\r\n]*)*\)\)?|\[\d+(?:[ ,–-]+\d+)*\]|\uE200cite\uE202[^\uE201]+\uE201)$/u;
 
 const markerSeparator = /^[\s.,;:!?]*$/u;
 const blankLine = /\r?\n[\t ]*\r?\n/u;
@@ -298,12 +268,12 @@ const utf16Offset = (text: string, points: number) => {
 
 const markerRange = (
   text: string,
-  rawStart: JsonValue | undefined,
-  rawEnd: JsonValue | undefined
+  rawStart: Schema.Json | undefined,
+  rawEnd: Schema.Json | undefined
 ) => {
   if (
-    !isJSONNumber(rawStart) ||
-    !isJSONNumber(rawEnd) ||
+    !Predicate.isNumber(rawStart) ||
+    !Predicate.isNumber(rawEnd) ||
     !Number.isSafeInteger(rawStart) ||
     !Number.isSafeInteger(rawEnd) ||
     rawStart < 0 ||
@@ -380,22 +350,27 @@ const passageBefore = (
   const start = groupStart(text, marker, markers);
   const before = text.slice(0, start);
 
-  const boundary = Math.max(
+  let boundary = Math.max(
     lastMatchEnd(paragraphBreaks, before),
-    lastMatchEnd(listItemBreaks, before),
-    ...markers.flatMap((other) => (other.end <= start ? [other.end] : []))
+    lastMatchEnd(listItemBreaks, before)
   );
+
+  for (const other of markers) {
+    if (other.end <= start && other.end > boundary) {
+      boundary = other.end;
+    }
+  }
 
   return text.slice(boundary, start).trim().replace(leadingPunctuation, "");
 };
 
 const collectPart = (
   text: string,
-  annotations: readonly JsonValue[],
-  sourcesByURL: Map<string, InternalSource>
+  annotations: Schema.JsonArray,
+  collector: SourceCollector
 ) => {
   const citations = annotations
-    .filter(isRecord)
+    .filter(isJsonObject)
     .filter((annotation) => annotation.type === "url_citation");
 
   const ranges = citations.map((annotation) =>
@@ -407,7 +382,7 @@ const collectPart = (
     .toSorted((left, right) => left.start - right.start);
 
   for (const [index, annotation] of citations.entries()) {
-    const url = isJSONString(annotation.url) ? annotation.url : undefined;
+    const url = Predicate.isString(annotation.url) ? annotation.url : undefined;
 
     if (url === undefined || url.length === 0 || !isSourceURL(url)) {
       continue;
@@ -420,90 +395,90 @@ const collectPart = (
         ? sliceSpan(text, annotation.start_index, annotation.end_index)
         : passageBefore(text, marker, markers);
 
-    const title = isJSONString(annotation.title) ? annotation.title : undefined;
+    const title = Predicate.isString(annotation.title)
+      ? annotation.title
+      : undefined;
 
     const published = parsedTimestamp(
       annotation.published_date ?? annotation.published
     );
 
-    addSource(sourcesByURL, url, { title, published, span });
+    collector.add(url, { title, published, span });
   }
 };
 
 const collectMessage = (
-  item: Record<string, JsonValue>,
-  sourcesByURL: Map<string, InternalSource>
+  item: Schema.JsonObject,
+  collector: SourceCollector
 ) => {
-  if (!Array.isArray(item.content)) {
+  if (!isJsonArray(item.content)) {
     return;
   }
 
   for (const part of item.content) {
     if (
-      isRecord(part) &&
+      isJsonObject(part) &&
       part.type === "output_text" &&
-      isJSONString(part.text) &&
-      Array.isArray(part.annotations)
+      Predicate.isString(part.text) &&
+      isJsonArray(part.annotations)
     ) {
-      collectPart(part.text, part.annotations, sourcesByURL);
+      collectPart(part.text, part.annotations, collector);
     }
   }
 };
 
 const collectActionSources = (
-  item: Record<string, JsonValue>,
-  sourcesByURL: Map<string, InternalSource>
+  item: Schema.JsonObject,
+  collector: SourceCollector
 ) => {
-  const action = isRecord(item.action) ? item.action : {};
+  const action = isJsonObject(item.action) ? item.action : {};
 
-  if (!Array.isArray(action.sources)) {
+  if (!isJsonArray(action.sources)) {
     return;
   }
 
   for (const rawSource of action.sources) {
-    if (!isRecord(rawSource) || rawSource.type !== "url") {
+    if (!isJsonObject(rawSource) || rawSource.type !== "url") {
       continue;
     }
 
-    const url = isJSONString(rawSource.url) ? rawSource.url : undefined;
+    const url = Predicate.isString(rawSource.url) ? rawSource.url : undefined;
 
     if (url === undefined || url.length === 0 || !isSourceURL(url)) {
       continue;
     }
 
-    const title = isJSONString(rawSource.title) ? rawSource.title : undefined;
+    const title = Predicate.isString(rawSource.title)
+      ? rawSource.title
+      : undefined;
 
     const published = parsedTimestamp(
       rawSource.published_date ?? rawSource.published
     );
 
-    addSource(sourcesByURL, url, { title, published });
+    collector.add(url, { title, published });
   }
 };
 
-const normalizeOutput = (output: JsonValue[]) => {
-  const sourcesByURL = new Map<string, InternalSource>();
+const normalizeOutput = (output: Schema.JsonArray) => {
+  const collector = new SourceCollector();
 
   for (const rawItem of output) {
-    if (!isRecord(rawItem)) {
+    if (!isJsonObject(rawItem)) {
       continue;
     }
 
     if (rawItem.type === "message") {
-      collectMessage(rawItem, sourcesByURL);
+      collectMessage(rawItem, collector);
     } else if (rawItem.type === "web_search_call") {
-      collectActionSources(rawItem, sourcesByURL);
+      collectActionSources(rawItem, collector);
     }
   }
 
-  const results: readonly WebSearch.Result[] = [...sourcesByURL.values()].map(
-    toResult
-  );
-
-  return results;
+  return collector.toResults();
 };
 
-const runOpenAIRequest = Effect.fnUntraced(function* runOpenAIRequest(
+const runOpenAIRequest = (
   client: HttpClient.HttpClient,
   endpoint: string,
   auth: {
@@ -514,7 +489,7 @@ const runOpenAIRequest = Effect.fnUntraced(function* runOpenAIRequest(
   config: OpenAIOptions,
   query: string,
   credentials: readonly Redacted.Redacted[]
-) {
+) => {
   let baseRequest = HttpClientRequest.post(endpoint).pipe(
     HttpClientRequest.bearerToken(auth.token),
     HttpClientRequest.accept("text/event-stream")
@@ -536,29 +511,18 @@ const runOpenAIRequest = Effect.fnUntraced(function* runOpenAIRequest(
     );
   }
 
-  const request = yield* HttpClientRequest.bodyJson(
-    buildResponsesBody(config, query)
-  )(baseRequest).pipe(Effect.mapError(() => sanitizeEncodeError("OpenAI")));
-
-  return yield* Effect.scoped(
-    Effect.gen(function* openAIRequest() {
-      const response = yield* HttpClient.withScope(client)
-        .execute(request)
-        .pipe(
-          Effect.mapError(() => sanitizeTransportError("OpenAI")),
-          withRequestOptions
-        );
-
-      if (response.status < 200 || response.status >= 300) {
-        return yield* providerError(response, "OpenAI", credentials);
-      }
-
-      const items = yield* collectOutputItems(response, credentials);
-
-      return normalizeOutput(items);
-    })
+  return executeJsonRequest(
+    client,
+    "OpenAI",
+    baseRequest,
+    buildResponsesBody(config, query),
+    credentials,
+    (response) =>
+      collectOutputItems(response, credentials).pipe(
+        Effect.map(normalizeOutput)
+      )
   );
-});
+};
 
 const executeOpenAI = Effect.fnUntraced(function* executeOpenAI(
   ctx: IntegrationContext,
@@ -566,12 +530,9 @@ const executeOpenAI = Effect.fnUntraced(function* executeOpenAI(
   config: OpenAIOptions,
   query: string
 ) {
-  yield* Effect.yieldNow;
-  const credential = yield* resolveCredential(ctx, "openai");
+  const { credential, baseURL } = yield* resolveCredential(ctx, "openai");
 
   if (credential.type === "key") {
-    const baseURL = yield* providerBaseURL(ctx, "openai");
-
     return yield* runOpenAIRequest(
       client,
       baseURL === undefined ? publicEndpoint : `${baseURL}/responses`,
@@ -584,8 +545,6 @@ const executeOpenAI = Effect.fnUntraced(function* executeOpenAI(
 
   if (credential.type === "oauth") {
     if (credential.methodID === "chatgpt-token-sharing") {
-      const baseURL = yield* providerBaseURL(ctx, "openai");
-
       return yield* runOpenAIRequest(
         client,
         baseURL === undefined ? publicEndpoint : `${baseURL}/responses`,
@@ -633,5 +592,4 @@ export const searchOpenAI = (
   config: OpenAIOptions,
   timeoutMs: number,
   query: string
-) =>
-  executeOpenAI(ctx, client, config, query).pipe(withSearchTimeout(timeoutMs));
+) => runSearch(timeoutMs, executeOpenAI(ctx, client, config, query));

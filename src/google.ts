@@ -1,31 +1,28 @@
-import { DateTime, Effect, Redacted, Stream } from "effect";
-import { HttpClient, HttpClientRequest } from "effect/http";
-import type { HttpClientResponse } from "effect/http";
+import type { WebSearch } from "@opencode/plugin/effect";
+import { DateTime, Effect, Predicate, Redacted, Stream } from "effect";
+import type { Schema } from "effect";
+import { HttpClientRequest } from "effect/http";
+import type { HttpClient, HttpClientResponse } from "effect/http";
 
 import { resolveCredential } from "./auth.js";
 import type { IntegrationContext } from "./auth.js";
 import type { GoogleOptions, SearchTimeRange } from "./config.js";
 import {
-  isJSONNumber,
-  isJSONString,
-  isRecord,
-  isSourceURL,
-  parsedTimestamp,
-  providerBaseURL,
-  providerError,
+  executeJsonRequest,
+  isJsonArray,
+  isJsonObject,
   readJSON,
+  runSearch,
   sanitizeEncodeError,
   sanitizeProviderMessage,
-  sanitizeTransportError,
   sseEvents,
-  toResult,
-  withRequestOptions,
-  withSearchTimeout,
-} from "./types.js";
-import type { InternalSource, JsonValue, WebSearch } from "./types.js";
+} from "./http.js";
+import { SourceCollector, isSourceURL, parsedTimestamp } from "./sources.js";
 
 const apiBase = "https://generativelanguage.googleapis.com/v1beta";
 const thinkingLevelWire = { minimal: "MINIMAL", low: "LOW", medium: "MEDIUM" };
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder("utf-8", { fatal: true });
 
 const blockedFinishReasons = new Set([
   "BLOCKED",
@@ -41,19 +38,6 @@ const blockedFinishReasons = new Set([
   "LANGUAGE",
   "ESCALATION",
   "PUP_LIMITED_DISABLED",
-]);
-
-const errorFinishReasons = new Set([
-  "MAX_TOKENS",
-  "CONTINUATION",
-  "OTHER",
-  "IMAGE_OTHER",
-  "MALFORMED_FUNCTION_CALL",
-  "UNEXPECTED_TOOL_CALL",
-  "NO_IMAGE",
-  "TOO_MANY_TOOL_CALLS",
-  "MISSING_THOUGHT_SIGNATURE",
-  "MALFORMED_RESPONSE",
 ]);
 
 const rangeOffsets = {
@@ -76,7 +60,7 @@ const timeRangeFilterFor = (
 
 const buildGenerateContentBody = Effect.fnUntraced(
   function* buildGenerateContentBody(config: GoogleOptions, query: string) {
-    const tool: Record<string, JsonValue> = {};
+    const tool: Record<string, Schema.Json> = {};
 
     if (config.searchTimeRange === "any") {
       tool.googleSearch = {};
@@ -87,7 +71,7 @@ const buildGenerateContentBody = Effect.fnUntraced(
       };
     }
 
-    const body: Record<string, JsonValue> = {};
+    const body: Record<string, Schema.Json> = {};
     body.contents = [{ role: "user", parts: [{ text: query }] }];
     body.tools = [tool];
     body.generationConfig = {
@@ -102,55 +86,66 @@ const buildGenerateContentBody = Effect.fnUntraced(
 
 interface MergedCandidate {
   readonly parts: (string | undefined)[];
-  grounding?: Record<string, JsonValue>;
+  activePartIndex: number;
+  lastPartThought?: boolean;
+  grounding?: Record<string, Schema.Json>;
   finishReason?: string;
   blockReason?: string;
 }
 
-const validGenerateContentEnvelope = (body: Record<string, JsonValue>) => {
-  if (body.promptFeedback !== undefined && !isRecord(body.promptFeedback)) {
+const createMergedCandidate = () => {
+  const merged: MergedCandidate = {
+    parts: [],
+    activePartIndex: 0,
+  };
+
+  return merged;
+};
+
+const validGenerateContentEnvelope = (body: Schema.JsonObject) => {
+  if (body.promptFeedback !== undefined && !isJsonObject(body.promptFeedback)) {
     return false;
   }
 
-  if (body.usageMetadata !== undefined && !isRecord(body.usageMetadata)) {
+  if (body.usageMetadata !== undefined && !isJsonObject(body.usageMetadata)) {
     return false;
   }
 
-  if (body.candidates !== undefined && !Array.isArray(body.candidates)) {
+  if (body.candidates !== undefined && !isJsonArray(body.candidates)) {
     return false;
   }
 
-  if (Array.isArray(body.candidates)) {
+  if (isJsonArray(body.candidates)) {
     return body.candidates.every((candidate) => {
-      if (!isRecord(candidate)) {
+      if (!isJsonObject(candidate)) {
         return false;
       }
 
       if (
         candidate.finishReason !== undefined &&
-        !isJSONString(candidate.finishReason)
+        !Predicate.isString(candidate.finishReason)
       ) {
         return false;
       }
 
       if (
         candidate.groundingMetadata !== undefined &&
-        !isRecord(candidate.groundingMetadata)
+        !isJsonObject(candidate.groundingMetadata)
       ) {
         return false;
       }
 
-      if (isRecord(candidate.groundingMetadata)) {
+      if (isJsonObject(candidate.groundingMetadata)) {
         const { groundingChunks, groundingSupports } =
           candidate.groundingMetadata;
 
-        if (groundingChunks !== undefined && !Array.isArray(groundingChunks)) {
+        if (groundingChunks !== undefined && !isJsonArray(groundingChunks)) {
           return false;
         }
 
         if (
           groundingSupports !== undefined &&
-          !Array.isArray(groundingSupports)
+          !isJsonArray(groundingSupports)
         ) {
           return false;
         }
@@ -161,31 +156,30 @@ const validGenerateContentEnvelope = (body: Record<string, JsonValue>) => {
       }
 
       return (
-        isRecord(candidate.content) &&
+        isJsonObject(candidate.content) &&
         (candidate.content.parts === undefined ||
-          (Array.isArray(candidate.content.parts) &&
+          (isJsonArray(candidate.content.parts) &&
             candidate.content.parts.every(
               (part) =>
-                isRecord(part) &&
-                (part.text === undefined || isJSONString(part.text)) &&
+                isJsonObject(part) &&
+                (part.text === undefined || Predicate.isString(part.text)) &&
                 (part.thought === undefined ||
-                  part.thought === true ||
-                  part.thought === false)
+                  Predicate.isBoolean(part.thought))
             )))
       );
     });
   }
 
-  return isRecord(body.promptFeedback) || isRecord(body.usageMetadata);
+  return isJsonObject(body.promptFeedback) || isJsonObject(body.usageMetadata);
 };
 
 const mergeGrounding = (
   merged: MergedCandidate,
-  metadata: Record<string, JsonValue>
+  metadata: Schema.JsonObject
 ) => {
   if (
-    !Array.isArray(metadata.groundingChunks) &&
-    !Array.isArray(metadata.groundingSupports)
+    !isJsonArray(metadata.groundingChunks) &&
+    !isJsonArray(metadata.groundingSupports)
   ) {
     return;
   }
@@ -196,34 +190,82 @@ const mergeGrounding = (
   for (const key of ["groundingChunks", "groundingSupports"]) {
     const incoming = metadata[key];
 
-    if (!Array.isArray(incoming)) {
+    if (!isJsonArray(incoming)) {
       continue;
     }
 
     const previous = grounding[key];
-    grounding[key] = Array.isArray(previous)
+    grounding[key] = isJsonArray(previous)
       ? [...previous, ...incoming]
       : [...incoming];
   }
 };
 
+const mergeParts = (merged: MergedCandidate, parts: Schema.JsonArray) => {
+  if (parts.length === 1) {
+    const [part] = parts;
+
+    if (!isJsonObject(part)) {
+      return;
+    }
+
+    const isThought = part.thought === true;
+
+    if (!isThought && !Predicate.isString(part.text)) {
+      return;
+    }
+
+    if (merged.lastPartThought === undefined) {
+      merged.activePartIndex = 0;
+      merged.lastPartThought = isThought;
+    } else if (merged.lastPartThought !== isThought) {
+      merged.activePartIndex += 1;
+      merged.lastPartThought = isThought;
+    }
+
+    if (!isThought && Predicate.isString(part.text)) {
+      merged.parts[merged.activePartIndex] =
+        (merged.parts[merged.activePartIndex] ?? "") + part.text;
+    }
+
+    return;
+  }
+
+  for (const [index, part] of parts.entries()) {
+    if (
+      isJsonObject(part) &&
+      part.thought !== true &&
+      Predicate.isString(part.text)
+    ) {
+      merged.parts[index] = (merged.parts[index] ?? "") + part.text;
+    }
+  }
+
+  const lastPart = parts.at(-1);
+
+  if (isJsonObject(lastPart)) {
+    merged.activePartIndex = parts.length - 1;
+    merged.lastPartThought = lastPart.thought === true;
+  }
+};
+
 const mergeChunk = Effect.fnUntraced(function* mergeChunk(
   merged: MergedCandidate,
-  payload: JsonValue,
+  payload: Schema.Json,
   credentials: readonly Redacted.Redacted[]
 ) {
-  if (!isRecord(payload)) {
+  if (!isJsonObject(payload)) {
     return merged;
   }
 
   if (payload.error !== undefined) {
-    if (!isRecord(payload.error)) {
+    if (!isJsonObject(payload.error)) {
       return yield* Effect.fail(
         new Error("Invalid Gemini web search response: malformed stream error")
       );
     }
 
-    const message = isJSONString(payload.error.message)
+    const message = Predicate.isString(payload.error.message)
       ? payload.error.message
       : "unknown error";
 
@@ -235,8 +277,9 @@ const mergeChunk = Effect.fnUntraced(function* mergeChunk(
   }
 
   if (
-    isRecord(payload.promptFeedback) &&
-    isJSONString(payload.promptFeedback.blockReason)
+    isJsonObject(payload.promptFeedback) &&
+    Predicate.isString(payload.promptFeedback.blockReason) &&
+    payload.promptFeedback.blockReason.length > 0
   ) {
     merged.blockReason = sanitizeProviderMessage(
       payload.promptFeedback.blockReason,
@@ -244,31 +287,31 @@ const mergeChunk = Effect.fnUntraced(function* mergeChunk(
     );
   }
 
-  if (!Array.isArray(payload.candidates) || payload.candidates.length === 0) {
+  if (!isJsonArray(payload.candidates) || payload.candidates.length === 0) {
     return merged;
   }
 
   const [candidate] = payload.candidates;
 
-  if (!isRecord(candidate)) {
+  if (!isJsonObject(candidate)) {
     return merged;
   }
 
-  const content = isRecord(candidate.content) ? candidate.content : {};
+  const content = isJsonObject(candidate.content) ? candidate.content : {};
 
-  if (Array.isArray(content.parts)) {
-    for (const [index, part] of content.parts.entries()) {
-      if (isRecord(part) && part.thought !== true && isJSONString(part.text)) {
-        merged.parts[index] = (merged.parts[index] ?? "") + part.text;
-      }
-    }
+  if (isJsonArray(content.parts)) {
+    mergeParts(merged, content.parts);
   }
 
-  if (isRecord(candidate.groundingMetadata)) {
+  if (isJsonObject(candidate.groundingMetadata)) {
     mergeGrounding(merged, candidate.groundingMetadata);
   }
 
-  if (isJSONString(candidate.finishReason)) {
+  if (
+    Predicate.isString(candidate.finishReason) &&
+    candidate.finishReason.length > 0 &&
+    candidate.finishReason !== "FINISH_REASON_UNSPECIFIED"
+  ) {
     merged.finishReason = sanitizeProviderMessage(
       candidate.finishReason,
       credentials
@@ -277,6 +320,11 @@ const mergeChunk = Effect.fnUntraced(function* mergeChunk(
 
   return merged;
 });
+
+const hasTerminalMetadata = (merged: MergedCandidate, payload: Schema.Json) =>
+  merged.finishReason !== undefined ||
+  merged.blockReason !== undefined ||
+  (isJsonObject(payload) && isJsonObject(payload.usageMetadata));
 
 const collectGenerateContent = Effect.fnUntraced(
   function* collectGenerateContent(
@@ -289,7 +337,7 @@ const collectGenerateContent = Effect.fnUntraced(
       const body = yield* readJSON(response, "Gemini");
 
       if (
-        !isRecord(body) ||
+        !isJsonObject(body) ||
         (body.error === undefined && !validGenerateContentEnvelope(body))
       ) {
         return yield* Effect.fail(
@@ -299,20 +347,31 @@ const collectGenerateContent = Effect.fnUntraced(
         );
       }
 
-      return yield* mergeChunk({ parts: [] }, body, credentials);
+      const merged = yield* mergeChunk(
+        createMergedCandidate(),
+        body,
+        credentials
+      );
+
+      if (!hasTerminalMetadata(merged, body)) {
+        return yield* Effect.fail(
+          new Error(
+            "Invalid Gemini web search response: response ended without terminal metadata"
+          )
+        );
+      }
+
+      return merged;
     }
 
-    const merged: MergedCandidate = { parts: [] };
+    const merged = createMergedCandidate();
     let terminal = false;
 
     yield* Stream.runForEach(sseEvents(response, "Gemini"), (payload) =>
       mergeChunk(merged, payload, credentials).pipe(
         Effect.tap(() =>
           Effect.sync(() => {
-            terminal ||=
-              merged.finishReason !== undefined ||
-              merged.blockReason !== undefined ||
-              (isRecord(payload) && isRecord(payload.usageMetadata));
+            terminal ||= hasTerminalMetadata(merged, payload);
           })
         )
       )
@@ -331,53 +390,55 @@ const collectGenerateContent = Effect.fnUntraced(
 );
 
 const collectChunks = (
-  chunks: JsonValue[],
-  sourcesByURL: Map<string, InternalSource>
+  chunks: Schema.JsonArray,
+  collector: SourceCollector
 ) => {
-  const chunkIndexToSource = new Map<number, InternalSource>();
+  const chunkIndexToURL = new Map<number, string>();
 
   for (const [index, rawChunk] of chunks.entries()) {
-    if (!isRecord(rawChunk)) {
+    if (!isJsonObject(rawChunk)) {
       continue;
     }
 
-    const web = isRecord(rawChunk.web) ? rawChunk.web : {};
-    const url = isJSONString(web.uri) ? web.uri : undefined;
+    const web = isJsonObject(rawChunk.web) ? rawChunk.web : {};
+    const url = Predicate.isString(web.uri) ? web.uri : undefined;
 
     if (url === undefined || url.length === 0 || !isSourceURL(url)) {
       continue;
     }
 
-    const title = isJSONString(web.title) ? web.title : undefined;
+    const title = Predicate.isString(web.title) ? web.title : undefined;
     const published = parsedTimestamp(web.published_date ?? web.published);
-    let source = sourcesByURL.get(url);
-
-    if (!source) {
-      source = { url, spans: [], seenSpans: new Set() };
-      sourcesByURL.set(url, source);
-    }
-
-    if (
-      (source.title === undefined || source.title.length === 0) &&
-      title !== undefined &&
-      title.length > 0
-    ) {
-      source.title = title;
-    }
-
-    if (source.published === undefined && published !== undefined) {
-      source.published = published;
-    }
-
-    chunkIndexToSource.set(index, source);
+    collector.add(url, { title, published });
+    chunkIndexToURL.set(index, url);
   }
 
-  return chunkIndexToSource;
+  return chunkIndexToURL;
 };
 
-const segmentSpan = (part: string, segment: Record<string, JsonValue>) => {
+const getEncodedPart = (
+  encodedParts: Map<number, Uint8Array>,
+  partIndex: number,
+  part: string
+) => {
+  let bytes = encodedParts.get(partIndex);
+
+  if (bytes === undefined) {
+    bytes = textEncoder.encode(part);
+    encodedParts.set(partIndex, bytes);
+  }
+
+  return bytes;
+};
+
+const segmentSpan = (
+  part: string,
+  segment: Schema.JsonObject,
+  encodedParts: Map<number, Uint8Array>,
+  partIndex: number
+) => {
   const supplied =
-    isJSONString(segment.text) && part.includes(segment.text)
+    Predicate.isString(segment.text) && part.includes(segment.text)
       ? segment.text
       : "";
 
@@ -385,8 +446,8 @@ const segmentSpan = (part: string, segment: Record<string, JsonValue>) => {
   const end = segment.endIndex;
 
   if (
-    !isJSONNumber(start) ||
-    !isJSONNumber(end) ||
+    !Predicate.isNumber(start) ||
+    !Predicate.isNumber(end) ||
     !Number.isSafeInteger(start) ||
     !Number.isSafeInteger(end) ||
     start < 0 ||
@@ -395,16 +456,14 @@ const segmentSpan = (part: string, segment: Record<string, JsonValue>) => {
     return supplied;
   }
 
-  const bytes = new TextEncoder().encode(part);
+  const bytes = getEncodedPart(encodedParts, partIndex, part);
 
   if (end > bytes.length) {
     return supplied;
   }
 
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(
-      bytes.slice(start, end)
-    );
+    return textDecoder.decode(bytes.subarray(start, end));
   } catch {
     return supplied;
   }
@@ -412,24 +471,27 @@ const segmentSpan = (part: string, segment: Record<string, JsonValue>) => {
 
 const collectSupports = (
   merged: MergedCandidate,
-  chunkIndexToSource: Map<number, InternalSource>
+  chunkIndexToURL: ReadonlyMap<number, string>,
+  collector: SourceCollector
 ) => {
   const supports = merged.grounding?.groundingSupports;
 
-  if (!Array.isArray(supports)) {
+  if (!isJsonArray(supports)) {
     return;
   }
 
+  const encodedParts = new Map<number, Uint8Array>();
+
   for (const rawSupport of supports) {
-    if (!isRecord(rawSupport)) {
+    if (!isJsonObject(rawSupport)) {
       continue;
     }
 
-    const segment = isRecord(rawSupport.segment) ? rawSupport.segment : {};
+    const segment = isJsonObject(rawSupport.segment) ? rawSupport.segment : {};
     const partIndex = segment.partIndex ?? 0;
 
     if (
-      !isJSONNumber(partIndex) ||
+      !Predicate.isNumber(partIndex) ||
       !Number.isSafeInteger(partIndex) ||
       partIndex < 0
     ) {
@@ -442,25 +504,24 @@ const collectSupports = (
       continue;
     }
 
-    const span = segmentSpan(part, segment);
+    const span = segmentSpan(part, segment, encodedParts, partIndex);
 
-    if (span.length === 0 || !Array.isArray(rawSupport.groundingChunkIndices)) {
+    if (span.length === 0 || !isJsonArray(rawSupport.groundingChunkIndices)) {
       continue;
     }
 
     for (const rawIndex of rawSupport.groundingChunkIndices) {
-      if (!isJSONNumber(rawIndex)) {
+      if (!Predicate.isNumber(rawIndex)) {
         continue;
       }
 
-      const source = chunkIndexToSource.get(rawIndex);
+      const url = chunkIndexToURL.get(rawIndex);
 
-      if (!source || source.seenSpans.has(span)) {
+      if (url === undefined) {
         continue;
       }
 
-      source.seenSpans.add(span);
-      source.spans.push(span);
+      collector.add(url, { span });
     }
   }
 };
@@ -477,37 +538,27 @@ const normalizeGenerateContent = Effect.fnUntraced(
       );
     }
 
-    if (finishReason !== undefined && blockedFinishReasons.has(finishReason)) {
-      return yield* Effect.fail(
-        new Error(
-          `Gemini web search blocked by the provider (finish reason ${finishReason})`
-        )
-      );
-    }
+    if (finishReason !== undefined && finishReason !== "STOP") {
+      const message = blockedFinishReasons.has(finishReason)
+        ? `Gemini web search blocked by the provider (finish reason ${finishReason})`
+        : `Gemini web search failed (finish reason ${finishReason})`;
 
-    if (finishReason !== undefined && errorFinishReasons.has(finishReason)) {
-      return yield* Effect.fail(
-        new Error(`Gemini web search failed (finish reason ${finishReason})`)
-      );
+      return yield* Effect.fail(new Error(message));
     }
 
     const chunks = merged.grounding?.groundingChunks;
 
-    if (!Array.isArray(chunks)) {
+    if (!isJsonArray(chunks)) {
       const empty: readonly WebSearch.Result[] = [];
 
       return empty;
     }
 
-    const sourcesByURL = new Map<string, InternalSource>();
-    const chunkIndexToSource = collectChunks(chunks, sourcesByURL);
-    collectSupports(merged, chunkIndexToSource);
+    const collector = new SourceCollector();
+    const chunkIndexToURL = collectChunks(chunks, collector);
+    collectSupports(merged, chunkIndexToURL, collector);
 
-    const results: readonly WebSearch.Result[] = [...sourcesByURL.values()].map(
-      toResult
-    );
-
-    return results;
+    return collector.toResults();
   }
 );
 
@@ -517,16 +568,13 @@ const executeGoogle = Effect.fnUntraced(function* executeGoogle(
   config: GoogleOptions,
   query: string
 ) {
-  yield* Effect.yieldNow;
-  const credential = yield* resolveCredential(ctx, "google");
+  const { credential, baseURL } = yield* resolveCredential(ctx, "google");
 
   if (credential.type !== "key") {
     return yield* Effect.fail(
       new Error("Unsupported Google credential type; expected a key credential")
     );
   }
-
-  const baseURL = yield* providerBaseURL(ctx, "google");
 
   const encodedModel = yield* Effect.try({
     try: () => encodeURIComponent(config.model),
@@ -544,29 +592,18 @@ const executeGoogle = Effect.fnUntraced(function* executeGoogle(
     )
   );
 
-  const request = yield* HttpClientRequest.bodyJson(payload)(baseRequest).pipe(
-    Effect.mapError(() => sanitizeEncodeError("Gemini"))
-  );
-
   const credentials = [credential.key];
 
-  return yield* Effect.scoped(
-    Effect.gen(function* googleRequest() {
-      const response = yield* HttpClient.withScope(client)
-        .execute(request)
-        .pipe(
-          Effect.mapError(() => sanitizeTransportError("Gemini")),
-          withRequestOptions
-        );
-
-      if (response.status < 200 || response.status >= 300) {
-        return yield* providerError(response, "Gemini", credentials);
-      }
-
-      const merged = yield* collectGenerateContent(response, credentials);
-
-      return yield* normalizeGenerateContent(merged);
-    })
+  return yield* executeJsonRequest(
+    client,
+    "Gemini",
+    baseRequest,
+    payload,
+    credentials,
+    (response) =>
+      collectGenerateContent(response, credentials).pipe(
+        Effect.flatMap(normalizeGenerateContent)
+      )
   );
 });
 
@@ -576,5 +613,4 @@ export const searchGoogle = (
   config: GoogleOptions,
   timeoutMs: number,
   query: string
-) =>
-  executeGoogle(ctx, client, config, query).pipe(withSearchTimeout(timeoutMs));
+) => runSearch(timeoutMs, executeGoogle(ctx, client, config, query));
