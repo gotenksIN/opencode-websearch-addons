@@ -13,15 +13,12 @@
     "url": "git+https://github.com/gotenksIN/opencode-websearch-addons.git"
   },
   "files": [
-    "dist",
-    "index.ts",
-    "src"
+    "dist"
   ],
   "type": "module",
   "main": "./dist/index.js",
   "exports": {
-    ".": "./dist/index.js",
-    "./source": "./index.ts"
+    ".": "./dist/index.js"
   },
   "scripts": {
     "lint": "oxlint --type-aware .",
@@ -47,7 +44,7 @@
     "ultracite": "latest"
   },
   "peerDependencies": {
-    "@opencode/plugin": "^2.4.1",
+    "@opencode/plugin": "^2.5.1",
     "effect": "^4.1.0"
   },
   "engines": {
