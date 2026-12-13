@@ -8,7 +8,7 @@ It registers two providers:
 - `openai`: OpenAI Web Search
 - `google`: Gemini Google Search
 
-The plugin requires `@opencode/plugin` 2.4.1 or newer and `effect` 4.1.0 or newer.
+The plugin requires `@opencode/plugin` 2.5.1 or newer and `effect` 4.1.0 or newer.
 
 ## Installation
 
@@ -53,7 +53,8 @@ When no connection is active, it uses the `apiKey` from the provider settings in
 The plugin reads only two provider settings: `baseURL` and `apiKey`.
 Other provider settings, such as custom headers, do not apply.
 If you use a gateway, set `baseURL` to a gateway that supports native search.
-OpenAI connections that use the `chatgpt-browser` or `chatgpt-headless` sign-in methods ignore `baseURL` and always use the ChatGPT endpoint.
+The plugin validates any configured `baseURL` before searching.
+OpenAI connections that use the `chatgpt-browser` or `chatgpt-headless` sign-in methods always send requests to the ChatGPT endpoint instead of `baseURL`.
 
 ## Options
 
