@@ -8,7 +8,6 @@ import { Credential } from "@opencode/core/credential";
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder";
 import { Watcher } from "@opencode/core/filesystem/watcher";
 import { Flag } from "@opencode/core/flag";
-import { Form } from "@opencode/core/form";
 import { Integration } from "@opencode/core/integration";
 import { Location } from "@opencode/core/location";
 import { Permission } from "@opencode/core/permission";
@@ -29,7 +28,6 @@ import plugin from "../index.js";
 
 const root = LayerNode.group([
   PluginHost.requirements,
-  Form.node,
   Credential.node,
   Config.node,
   Flag.node,
@@ -150,13 +148,14 @@ export const createHost = async (
         ? ConfigProviderPlugin.Plugin.effect(ctx)
         : providers.transform((editor) => {
             for (const id of ["openai", "google"]) {
-              const info = Provider.Info.empty(Provider.ID.make(id));
+              const providerID = Provider.ID.make(id);
+              const info = Provider.Info.empty(providerID);
 
               const settings = providerSettings?.get(id) ?? {};
 
-              editor.add({
-                info: Object.assign(info, { settings }),
-                models: [],
+              editor.add({ info, models: [] });
+              editor.update(providerID, (provider) => {
+                provider.settings = settings;
               });
             }
           })
@@ -230,7 +229,10 @@ export const createHost = async (
           "Expected a provider Error inside the host request failure"
         );
       },
-      credential: async (integrationID: string, value: PluginCredential) => {
+      credential: async (
+        integrationID: string,
+        value: typeof Credential.Value.Encoded
+      ) => {
         await run(
           credentials.create({
             integrationID: Integration.ID.make(integrationID),
@@ -256,6 +258,14 @@ export const createHost = async (
               messageID: SessionMessage.ID.make("msg_fixture"),
               id: Tool.CallID.make("fixture-call"),
               progress: () => Effect.void,
+              tool: {
+                call: () =>
+                  Effect.fail(
+                    new Tool.Error({
+                      message: "Nested tool calls are unsupported",
+                    })
+                  ),
+              },
             }
           )
         );
@@ -266,15 +276,3 @@ export const createHost = async (
     throw error;
   }
 };
-
-type PluginCredential =
-  | { readonly type: "key"; readonly key: string }
-  | {
-      readonly type: "oauth";
-      readonly methodID: string;
-      readonly access: string;
-      readonly refresh: string;
-      readonly expires: number;
-      readonly metadata?: Record<string, string>;
-    }
-  | { readonly type: "external"; readonly methodID: string };

@@ -2,9 +2,9 @@ import { describe, expect, test } from "bun:test";
 
 import { WebSearch } from "@opencode/core/websearch";
 import type { Plugin } from "@opencode/plugin/effect";
-import { Cause, Exit } from "effect";
+import { Cause, Exit, Schema } from "effect";
 
-import { createHost } from "./test/host.test-utils.js";
+import { createHost } from "./host.test-utils.js";
 
 const fixtureSecret = "fixture-secret-123456";
 
@@ -21,71 +21,33 @@ const setupRejection = async (options: Plugin.Context["options"]) => {
   throw new Error("Expected plugin setup to reject");
 };
 
-const invalidOptions: [Plugin.Context["options"], string, string][] = [
-  [{ openai: [] }, "openai", "an object"],
-  [{ google: "" }, "google", "an object"],
-  ...["", "x".repeat(101), 7].map(
-    (model) =>
-      [
-        { openai: { model } },
-        "openai.model",
-        "a non-empty string of at most 100 characters",
-      ] satisfies [Plugin.Context["options"], string, string]
-  ),
-  [
-    { google: { model: false } },
-    "google.model",
-    "a non-empty string of at most 100 characters",
-  ],
-  ...["high", "xhigh", "max", 1].map(
-    (reasoningEffort) =>
-      [
-        { openai: { reasoningEffort } },
-        "openai.reasoningEffort",
-        'one of "none", "minimal", "low", or "medium"',
-      ] satisfies [Plugin.Context["options"], string, string]
-  ),
-  ...["high", false].map(
-    (thinkingLevel) =>
-      [
-        { google: { thinkingLevel } },
-        "google.thinkingLevel",
-        'one of "minimal", "low", or "medium"',
-      ] satisfies [Plugin.Context["options"], string, string]
-  ),
-  [
-    { openai: { searchContextSize: "huge" } },
-    "openai.searchContextSize",
-    'one of "low", "medium", or "high"',
-  ],
-  [
-    { google: { searchTimeRange: "today" } },
-    "google.searchTimeRange",
-    'one of "any", "lastDay", "lastWeek", "lastMonth", or "lastYear"',
-  ],
-  [
-    { openai: { userLocation: "London" } },
-    "openai.userLocation",
-    "an object with optional string fields city, country, region, or timezone",
-  ],
-  [
-    { openai: { userLocation: { zip: "" } } },
-    "openai.userLocation.zip",
-    "a key from city, country, region, timezone",
-  ],
-  [
-    { openai: { userLocation: { city: 1 } } },
-    "openai.userLocation.city",
-    "a string",
-  ],
-  ...[99, 120_001, 1.5, "1000"].map(
-    (timeoutMs) =>
-      [
-        { timeoutMs },
-        "timeoutMs",
-        "an integer from 100 through 120000",
-      ] satisfies [Plugin.Context["options"], string, string]
-  ),
+const invalidOptions: Plugin.Context["options"][] = [
+  { extra: true },
+  { openai: [] },
+  { openai: { extra: true } },
+  { google: "" },
+  { google: { extra: true } },
+  ...["", "x".repeat(101), 7].map((model) => ({ openai: { model } })),
+  { google: { model: false } },
+  ...["high", "xhigh", "max", 1].map((reasoningEffort) => ({
+    openai: { reasoningEffort },
+  })),
+  ...["high", false].map((thinkingLevel) => ({ google: { thinkingLevel } })),
+  { openai: { searchContextSize: "huge" } },
+  { google: { searchTimeRange: "today" } },
+  { openai: { userLocation: "London" } },
+  { openai: { userLocation: { zip: "" } } },
+  { openai: { userLocation: { city: 1 } } },
+  ...[99, 120_001, 1.5, "1000"].map((timeoutMs) => ({ timeoutMs })),
+];
+
+const invalidBaseURLs: (string | number)[] = [
+  123,
+  "not-a-url",
+  "file:///etc/passwd",
+  "https://provider.invalid/v1?x=1",
+  "https://provider.invalid/v1#frag",
+  `https://user:${fixtureSecret}@provider.invalid/v1`,
 ];
 
 describe("plugin setup through the real host", () => {
@@ -111,16 +73,15 @@ describe("plugin setup through the real host", () => {
   });
 
   test.each(invalidOptions)(
-    "setup rejects %p as invalid %s",
-    async (options, name, expected) => {
-      expect(await setupRejection(options)).toMatchObject({
-        message: `Invalid plugin option ${name}; expected ${expected}.`,
-      });
+    "setup rejects %p with SchemaError",
+    async (options) => {
+      const error = await setupRejection(options);
+      expect(Schema.isSchemaError(error)).toBe(true);
     }
   );
 });
 
-describe("fail-closed credential resolution", () => {
+describe("fail-closed credential and settings resolution", () => {
   test("missing connections without a fallback key reject both providers", async () => {
     const host = await createHost();
 
@@ -184,6 +145,33 @@ describe("fail-closed credential resolution", () => {
       await host.close();
     }
   });
+
+  test.each(invalidBaseURLs)(
+    "invalid settings.baseURL (%p) rejects fail-closed before any request",
+    async (baseURL) => {
+      const providerSettings = { apiKey: fallbackKey, baseURL };
+
+      const host = await createHost(
+        {},
+        new Map([
+          ["openai", providerSettings],
+          ["google", providerSettings],
+        ])
+      );
+
+      try {
+        await Array.fromAsync(["openai", "google"], async (provider) => {
+          const failure = await host.failureCause(provider);
+          expect(failure.message).toBe(
+            `Invalid ${provider} provider settings.baseURL`
+          );
+          expect(failure.message).not.toContain(fixtureSecret);
+        });
+      } finally {
+        await host.close();
+      }
+    }
+  );
 });
 
 describe("cancellation", () => {

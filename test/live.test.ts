@@ -39,7 +39,8 @@ const Output = Schema.Array(
 
 const Metadata = Schema.Struct({ provider: Schema.String });
 
-const bareLink = /^\(?\[[^\]\r\n]*\]\(https?:\/\/[^\s)\r\n]+\)\)?$/u;
+const bareLink =
+  /^\(?\[[^\]\r\n]*\]\(https?:\/\/(?:\([^\s()\r\n]*\)|[^\s()\r\n])[^\s()\r\n]*(?:\([^\s()\r\n]*\)[^\s()\r\n]*)*\)\)?$/u;
 
 const credentials = Schema.Struct({
   baseURL: Schema.String.check(Schema.isMinLength(1)),
@@ -96,6 +97,14 @@ const live = async (
   }
 
   let host: Awaited<ReturnType<typeof createHost>> | undefined;
+
+  let rendered:
+    | {
+        readonly output: typeof Output.Type;
+        readonly content: string;
+      }
+    | undefined;
+
   let failure: Error | undefined;
 
   try {
@@ -103,10 +112,10 @@ const live = async (
     const result = await host.render(provider, query);
     const metadata = Schema.decodeUnknownSync(Metadata)(result.metadata);
     expect(metadata.provider).toBe(provider);
-    verify({
+    rendered = {
       output: Schema.decodeUnknownSync(Output)(result.output),
       content: Schema.decodeUnknownSync(Schema.String)(result.content),
-    });
+    };
   } catch {
     failure = new Error(
       `Live ${provider} host E2E failed. Check gateway search support, credentials, model access, and the request budget.`
@@ -121,6 +130,10 @@ const live = async (
 
   if (failure) {
     throw failure;
+  }
+
+  if (rendered !== undefined) {
+    verify(rendered);
   }
 };
 
@@ -143,7 +156,7 @@ const expectAttributedSources = ({
 
   for (const source of output) {
     expect(["http:", "https:"]).toContain(new URL(source.url).protocol);
-    expect(content).toContain(source.url);
+    expect(content.includes(source.url)).toBe(true);
 
     if (source.published !== undefined) {
       expect(new Date(source.published).toISOString()).toBeString();
@@ -189,10 +202,10 @@ describe("live host E2E", () => {
         configuredTimeoutMs,
         ungroundedQuery,
         ({ output, content }) => {
-          expect(output).toEqual([]);
-          expect(content).toBe(
-            "No search results found. Please try a different query."
-          );
+          expect(output.length).toBe(0);
+          expect(
+            content === "No search results found. Please try a different query."
+          ).toBe(true);
         }
       );
     },
